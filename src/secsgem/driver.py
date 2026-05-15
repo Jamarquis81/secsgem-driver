@@ -138,7 +138,7 @@ class SecsGemDriver:
             return True
 
         logger.info(f"Connecting to {self.config.equipment.type} at "
-                   f"{self.config.connection.ip_address}:{self.config.connection.port}")
+                    f"{self.config.connection.ip_address}:{self.config.connection.port}")
 
         try:
             # Establish HSMS connection
@@ -155,17 +155,24 @@ class SecsGemDriver:
                     interval=self.config.settings.heartbeat_interval
                 )
 
-            # Update statistics (use isoformat for JSON serialization)
+            # Update statistics
             self.stats['connected_since'] = datetime.now().isoformat()
 
             logger.info(f"✅ Connected to {self.config.equipment.type}")
 
-            # Send S1F13 (Establish Communications)
-            try:
-                await self.send("S1F13")
-                logger.info("✅ Communications established (S1F13/F14)")
-            except Exception as e:
-                logger.warning(f"S1F13 failed (non-critical): {e}")
+            # ------------------------------------------------------------------
+            # GEM Communications (S1F13 / S1F14)
+            # ------------------------------------------------------------------
+            if str(self.config.connection.mode).lower() == "active":
+                # ACTIVE = host → we initiate comms
+                try:
+                    await self.send("S1F13")
+                    logger.info("✅ Communications established (S1F13/F14)")
+                except Exception as e:
+                    logger.warning(f"S1F13 failed (non-critical): {e}")
+            else:
+                # PASSIVE = equipment → host initiates
+                logger.info("Passive mode: waiting for host S1F13")
 
             return True
 

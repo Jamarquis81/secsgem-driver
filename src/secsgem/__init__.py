@@ -36,6 +36,7 @@ from .config import (
 from .messages import MessageBuilder
 from .driver import SecsGemDriver
 
+import secrets
 __version__ = "1.0.0"
 
 __all__ = [
