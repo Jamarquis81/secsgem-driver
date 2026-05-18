@@ -355,12 +355,25 @@ class SecsGemDriver:
 
         # Parse S2F42 reply
         if reply:
-            hcack = reply.get('HCACK', -1)
+            hcack = None
+
+            # Handle structured dict reply
+            if isinstance(reply, dict):
+                if "HCACK" in reply:
+                    hcack = reply["HCACK"]
+                elif "data" in reply and isinstance(reply["data"], list):
+                    if len(reply["data"]) > 0:
+                        hcack = reply["data"][0]
+
+            if hcack is None:
+                hcack = -1
+
             if hcack == 0:
                 logger.info(f"✅ Command {command_name} acknowledged")
             else:
                 logger.error(f"❌ Command {command_name} rejected (HCACK={hcack})")
                 raise RuntimeError(f"Command rejected: HCACK={hcack}")
+
 
         return reply or {}
 
