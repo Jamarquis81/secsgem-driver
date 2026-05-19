@@ -99,6 +99,7 @@ class SecsGemDriver:
 
         # Event handlers
         self._event_handlers: Dict[int, List[Callable]] = {}
+        self._message_handlers: List[Callable] = []
 
         # Status
         self.connected = False
@@ -245,6 +246,13 @@ class SecsGemDriver:
     # Message Sending
     # ------------------------------------------------------------------------
 
+    def on_message(self, pattern="*"):
+        """Decorator for message subscription (captures both RX and TX)"""
+        def decorator(func: Callable):
+            self._message_handlers.append(func)
+            return func
+        return decorator
+
     async def send(self, message_name: str, params: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         """
         Send a SECS message
@@ -303,6 +311,11 @@ class SecsGemDriver:
             if reply:
                 reply_header, reply_data = reply
                 logger.debug(f"Received reply: {reply_header}")
+                
+                # Notify handlers of the incoming reply
+                decoded_reply = None
+                if reply_data: decoded_reply, _ = decode(reply_data)
+                self._notify_message_handlers("RX", reply_header, decoded_reply)
 
                 # Decode SECS-II data
                 if reply_data:
@@ -365,14 +378,18 @@ class SecsGemDriver:
                     if len(reply["data"]) > 0:
                         hcack = reply["data"][0]
 
-            if hcack is None:
-                hcack = -1
+        if hcack is None:
+            hcack = -1
 
-            if hcack == 0:
-                logger.info(f"✅ Command {command_name} acknowledged")
-            else:
-                logger.error(f"❌ Command {command_name} rejected (HCACK={hcack})")
-                raise RuntimeError(f"Command rejected: HCACK={hcack}")
+        # ✅ Convert B[1] binary HCACK to int (e.g., b'\x00' -> 0)
+        if isinstance(hcack, (bytes, bytearray)):
+            hcack = hcack[0] if len(hcack) else -1
+
+        if hcack == 0:
+            logger.info(f"✅ Command {command_name} acknowledged")
+        else:
+            logger.error(f"❌ Command {command_name} rejected (HCACK={hcack})")
+            raise RuntimeError(f"Command rejected: HCACK={hcack}")
 
 
         return reply or {}
@@ -457,6 +474,12 @@ class SecsGemDriver:
         self._event_handlers[ceid].append(callback)
         logger.info(f"Subscribed to event {ceid}")
 
+    def _notify_message_handlers(self, direction: str, header: HSMSHeader, data: Any):
+        """Internal: Notify registered message handlers"""
+        for handler in self._message_handlers:
+            # Create task to avoid blocking the caller
+            asyncio.create_task(self._safe_run_message_handler(handler, direction, header, data))
+
     def unsubscribe_event(self, ceid: int, callback: Optional[Callable] = None):
         """
         Unsubscribe from event
@@ -484,9 +507,76 @@ class SecsGemDriver:
                 reply_function=reply_function,
                 data=encoded
             )
+            # Capture outgoing reply
+            self._notify_message_handlers("TX", original_header, reply_data)
         except Exception as e:
             logger.error(f"Failed to send reply S{original_header.stream & 0x7F}F{reply_function}: {e}")
+    def _build_s2f42(self, hcack: int, param_acks: Optional[list] = None):
+        """
+        Build S2F42 body in standard form:
+          <L[2]
+            <B[1] HCACK>
+            <L[n] ...optional parameter acks...>
+          >
+        HCACK must be B[1] for best compatibility with host libraries. [2](https://secsgem.readthedocs.io/en/v0.3.0/_modules/secsgem/secs/functions/s02f42.html)[1](https://secs-docs.gathertech.com.tw/gem200/12-remote-commands/)
+        """
+        if param_acks is None:
+            param_acks = []
 
+        # HCACK as B[1]
+        hcack_b = bytes([hcack & 0xFF])
+
+        # Return Python object that secs2.encode() will encode as List/Binary/List
+        return [hcack_b, param_acks]
+
+    def _handle_s2f41(self, decoded_data) -> int:
+        """
+        Decide HCACK for S2F41.
+        Returns:
+          0 = accepted
+          1 = invalid command
+          2 = cannot perform now
+          3 = parameter error
+        (Common GEM meanings) [1](https://secs-docs.gathertech.com.tw/gem200/12-remote-commands/)
+        """
+        # Expect decoded_data like:
+        #   ['LOAD_LOT', [ ['PORT','A'], ['LOT_ID','...'], ... ]]
+        if not isinstance(decoded_data, list) or len(decoded_data) < 1:
+            return 3
+
+        rcmd = decoded_data[0]
+        params = decoded_data[1] if len(decoded_data) > 1 else []
+
+        if not isinstance(rcmd, str) or not rcmd:
+            return 3
+
+        # Check command exists in YAML
+        cmd_def = self.config.get_command(rcmd)
+        if not cmd_def:
+            return 1
+
+        # Convert param list-of-pairs into a dict
+        param_dict = {}
+        if params is None:
+            params = []
+        if not isinstance(params, list):
+            return 3
+
+        for pair in params:
+            if not isinstance(pair, list) or len(pair) != 2:
+                return 3
+            k, v = pair
+            if not isinstance(k, str):
+                return 3
+            param_dict[k] = v
+
+        # Enforce required params from YAML command definition
+        for p in cmd_def.parameters:
+            if getattr(p, "required", False) and p.name not in param_dict:
+                return 3
+
+        return 0
+    
     async def _handle_message(self, header: HSMSHeader, data: bytes):
         """Internal: Handle incoming primary message"""
         self.stats['messages_received'] += 1
@@ -500,8 +590,11 @@ class SecsGemDriver:
             if data:
                 decoded_data, _ = decode(data)
 
-            stream = header.stream & 0x7F
+            # Notify generic handlers of incoming primary message
+            self._notify_message_handlers("RX", header, decoded_data)
 
+            stream = header.stream & 0x7F
+            func = header.function
             # Handle S1F1 (Are You There) - auto reply with S1F2
             if stream == 1 and header.function == 1:
                 if header.w_bit:
@@ -518,9 +611,23 @@ class SecsGemDriver:
             elif stream == 5 and header.function == 1:
                 await self._handle_alarm_report(header, decoded_data)
 
-            # For any other W-bit message, send a generic ack
+            
+            # Handle S2F41 (Remote Command) explicitly -> S2F42
+            elif stream == 2 and func == 41 and header.w_bit:
+
+                # ✅ Route command to higher-layer callbacks
+                if hasattr(self, "on_s2f41"):
+                    hcack = await self.on_s2f41(decoded_data)
+                else:
+                    hcack = 1  # reject if not wired
+
+                reply_body = self._build_s2f42(hcack)
+                await self._send_reply(header, 42, reply_body)
+
+            # For any other W-bit message, send a generic ack (still OK for now)
             elif header.w_bit:
                 await self._send_reply(header, header.function + 1, 0)
+
 
         except Exception as e:
             logger.error(f"Error handling message: {e}")
@@ -593,6 +700,13 @@ class SecsGemDriver:
                         loop.run_in_executor(None, handler, event_data)
                 except Exception as e:
                     logger.error(f"Error triggering event handler for CEID {ceid}: {e}")
+
+    async def _safe_run_message_handler(self, handler, direction, header, data):
+        """Run an async message handler safely"""
+        try:
+            await handler(direction, header, data)
+        except Exception as e:
+            logger.error(f"Error in async message handler: {e}")
 
     async def _safe_run_handler(self, handler, event_data):
         """Run an async handler and catch exceptions to avoid unhandled task errors"""

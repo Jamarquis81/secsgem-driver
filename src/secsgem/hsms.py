@@ -18,8 +18,32 @@ import secrets
 from enum import IntEnum
 from typing import Optional, Tuple, Callable, Dict, Any, Set
 from dataclasses import dataclass
+from .secs2 import decode, format_bytes
 
 logger = logging.getLogger(__name__)
+
+
+
+def _safe_decode_secs2(payload: bytes):
+    try:
+        obj, used = decode(payload)
+        return True, obj
+    except Exception as e:
+        return False, str(e)
+
+
+def _pretty_secs(obj, indent=0):
+    """Pretty print SECS-II decoded data"""
+    spacing = "  " * indent
+
+    if isinstance(obj, list):
+        out = [spacing + "<L ["]
+        for item in obj:
+            out.append(_pretty_secs(item, indent + 1))
+        out.append(spacing + "]>")
+        return "\n".join(out)
+
+    return spacing + repr(obj)
 
 
 # ============================================================================
@@ -492,7 +516,21 @@ class HSMSConnection:
                 header = HSMSHeader.from_bytes(message_data[:10])
                 data = message_data[10:] if len(message_data) > 10 else b''
 
-                logger.debug(f"Received message: {header}, data length={len(data)}")
+                logger.info(f"RX HEADER: {header}")
+                logger.info(f"RX DATA LENGTH: {len(data)}")
+
+                if data:
+                    # ---- RAW HEX DUMP ----
+                    logger.info("RX RAW DATA (HEX):\n" + format_bytes(data))
+
+                    # ---- TRY DECODE SECS-II ----
+                    ok, decoded = _safe_decode_secs2(data)
+
+                    if ok:
+                        logger.info("RX DECODED SECS-II:\n" + _pretty_secs(decoded))
+                    else:
+                        logger.warning(f"SECS-II decode failed: {decoded}")
+
                 await self._handle_received_message(header, data)
 
         except asyncio.CancelledError:
